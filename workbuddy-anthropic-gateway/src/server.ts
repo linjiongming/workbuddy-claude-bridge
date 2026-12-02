@@ -212,6 +212,21 @@ function describeSkipped(): string {
   );
 }
 
+/** 401/403 时把「这份凭据来自哪个文件、还有哪些文件被跳过」一并告诉调用方。
+ * 典型坑：加密凭据被跳过 → 网关退回一份旧的明文凭据 → 上游回 401，
+ * 但看上去像是网关自己的 API key 无效。 */
+function credentialHint(cred: { sourcePath: string }): string {
+  const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
+  let hint = `\n本次使用的凭据：${base(cred.sourcePath)}`;
+  if (pool.skipped.length > 0) {
+    hint +=
+      `\n另有 ${pool.skipped.length} 个凭据文件被跳过：` +
+      pool.skipped.map((s) => `${base(s.path)}（${s.reason}）`).join("、") +
+      `\n加密文件被跳过时网关会退回旧凭据，去配 accounts.atRestKeys 再重启即可。`;
+  }
+  return hint;
+}
+
 async function serveSuccess(
   res: ServerResponse,
   upstream: Response,
@@ -379,14 +394,17 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse, raw: st
       sendError(
         res,
         401,
-        `账号「${pool.label(cred)}」登录态已失效且刷新失败。请在 WorkBuddy 桌面端重新登录，或用 xdpool 插件扫码添加账号。`,
+        `账号「${pool.label(cred)}」登录态已失效且刷新失败。请在 WorkBuddy 桌面端重新登录，或用 xdpool 插件扫码添加账号。` +
+          credentialHint(cred),
       );
       return;
     }
 
     if (!cfg.modelFallback || !FALLBACK_STATUSES.has(result.status)) {
       log(`   ${model} 失败 HTTP ${result.status}，放弃`);
-      sendError(res, clientStatus(result.status), lastMessage);
+      const detail =
+        result.status === 401 || result.status === 403 ? `${lastMessage}${credentialHint(cred)}` : lastMessage;
+      sendError(res, clientStatus(result.status), detail);
       return;
     }
 
