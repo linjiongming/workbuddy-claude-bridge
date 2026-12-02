@@ -86,23 +86,73 @@ cc-switch 写的就是 `~/.claude/settings.json` 的 `env` 块，填这几项：
 
 ---
 
+## 开机自启
+
+`WorkBuddyGateway` 计划任务（登录触发，当前用户身份）会跑 `hidden-start.vbs`：
+
+1. 先跑 `scripts/sync-at-rest-key.py`：`config.json` 的 `atRestKeys` 还能解开就秒退
+   （纯文本校验，不碰内存）；解不开才去 WorkBuddy 进程里捞新的 build key 并写回配置
+2. 确认没有别的网关在跑（按命令行里的 `src/server.ts` 判断），避免重复启动
+3. 用 `node src/server.ts` 无窗口拉起网关，脚本自身常驻 —— 网关退出时 VBS 也结束，
+   计划任务会按 RestartCount=3 / 间隔 1 分钟自动重启
+
+落地文件：
+
+- 日志：`data/logs/gateway.out.log`、`data/logs/gateway.err.log`、`data/logs/key-sync.log`
+- 手动验证：`Get-ScheduledTask WorkBuddyGateway`、`Get-NetTCPConnection -LocalPort 8789`
+- 手动重启：`Stop-Process -Id (Get-NetTCPConnection -LocalPort 8789 -State Listen).OwningProcess -Force`
+  然后 `Start-ScheduledTask WorkBuddyGateway`
+
+> 换了机器 / 换了 WorkBuddy 安装路径时，重新注册任务即可（`scripts/setup-gateway.ps1` 里已带这一步）。
+
 ## 账号从哪来
 
 网关扫描 `%APPDATA%` 和 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\*.info`，
 即你已有的 WorkBuddy 登录态 —— **不需要重新登录，也不用改 xdpool 插件的任何流程**。
 
-**只认明文令牌。** `accessToken` 必须是裸字符串；桌面端 5.6.0+ 会把令牌包成 `$wbEncrypted` 对象，
-这类文件会被跳过并在启动日志里列出原因（不做任何猜测性解包 —— 猜错会拿到密文当令牌用）。
+**桌面端 5.6+ 的 `$wbEncrypted` 信封可以直接用**，前提是 `config.json` 里配了
+`accounts.atRestKeys`（见下节）。没配密钥时这类文件会被跳过并在启动日志里写明原因。
 
-要产出可用的明文凭据，任选其一：
+也可继续用明文凭据（任选其一，写出 `workbuddy-scan-<id>.info` / `workbuddy-pool-*.info`）：
 
-- 用 **xdpool 插件卡片里的「添加账号」**扫码登录 → 写出 `workbuddy-scan-<id>.info`
-- 让 **workbuddy-switch** 同步一次 → 写出 `workbuddy-pool-*.info`（同步成功后就会生成这种明文凭据）
+- 用 **xdpool 插件卡片里的「添加账号」**扫码登录
+- 让 **workbuddy-switch** 同步一次
+
+### 解桌面端加密信封：`accounts.atRestKeys`
+
+桌面端把 `accessToken` / `refreshToken` 写成 AES-256-GCM 信封（AAD 由 `WB-AAD\0` 常量拼成），
+密钥是编译进 `WorkBuddy-app.exe` 的 build key，由原生绑定在运行时下发给 JS 侧，**不落盘**。
+在运行中的 WorkBuddy 进程里把它捞出来后写进配置即可：
+
+```powershell
+python scripts/extract-at-rest-key.py
+# symmetricKey keyId=9127dea1b44020a7 keyBase64=x0qv...QFU=
+```
+
+把输出的两个值写进**本机覆盖文件** `workbuddy-anthropic-gateway/config.local.json`
+（已被 `.gitignore` 忽略，不会被提交；网关会把它深合并到 `config.json` 之上）：
+
+```json
+{
+  "accounts": {
+    "atRestKeys": [{ "keyId": "9127dea1b44020a7", "keyBase64": "x0qv...QFU=" }]
+  }
+}
+```
+
+`config.json` 里的 `accounts.atRestKeys` 保持 `[]` 就好——它是要提交进仓库的模板。
+
+解不开（keyId 对不上 / GCM 认证失败）就只会跳过该文件，不会拿密文当令牌用。
+WorkBuddy 大版本升级后 build key 可能变化：重新跑一次 `extract-at-rest-key.py` 换掉配置即可
+（跑之前让桌面端保持运行、刚登录过一次更容易扫到）。
+
+用 `atRestKeys` 解出来的凭据**带 refreshToken**，网关会自动续期，不会因为 accessToken 到期就 401。
 
 多账号按顺序轮询，可用请求头 `x-wb-account: <uid|uin|备注名>` 指定。
 
-> `workbuddy-pool-*.info` 里**没有 refreshToken**，所以网关无法为它续期。
-> 令牌失效时（401）会提示你重新登录；网关每 60 秒重扫一次目录，桌面端/switch 刷新后会自动跟上。
+> 明文的 `workbuddy-pool-*.info` 里**没有 refreshToken**，网关无法为它续期；
+> 桌面端（加密）文件解出来的是**带 refreshToken** 的完整凭据，网关可以自己续期。
+> 网关每 60 秒重扫一次目录，桌面端/switch 刷新后会自动跟上。
 
 ---
 
@@ -144,7 +194,8 @@ cc-switch 写的就是 `~/.claude/settings.json` 的 `env` 块，填这几项：
 
 | 现象 | 原因 |
 |---|---|
-| 启动日志显示 `0 个可用` | 所有 `.info` 都是 `$wbEncrypted`。用 xdpool 扫码加号，或让 switch 同步一次 |
+| 启动日志显示 `0 个可用` | 所有 `.info` 都是 `$wbEncrypted` 且没配 `accounts.atRestKeys`。配密钥（见「解桌面端加密信封」），或用 xdpool 扫码加号 |
+| 加密文件仍被跳过，原因写 keyId 对不上 | WorkBuddy 升级过，build key 变了：重跑 `scripts/extract-at-rest-key.py` 更新 `atRestKeys` |
 | 返回 401 | 网关密钥不对（见 `data/api-key.txt`） |
 | 返回 503 | 没有可用账号，看启动日志的跳过原因 |
 | 空正文 + `stop_reason: max_tokens` | 推理吃光了预算。检查 `minMaxTokens` 是否被调成 0 或过低 |

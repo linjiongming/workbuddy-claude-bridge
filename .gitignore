@@ -3,6 +3,8 @@ workbuddy-anthropic-gateway/data/
 data/
 *.log
 config.local.json
+config.json.bak-*
+*.bak-*
 
 # 系统与编辑器
 Thumbs.db

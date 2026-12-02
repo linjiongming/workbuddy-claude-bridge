@@ -72,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File scripts\doctor.ps1
 2. 打开 APP → 登录 → 点「同步」
 3. 验证：`doctor.ps1` 第 3 项应变 ✅（出现 `workbuddy-pool-*.info`)
 
-**避坑**：桌面端 5.6+ 会把令牌写成 `$wbEncrypted` 加密包装，这类文件网关会跳过。**必须有至少一个明文 pool 文件**，没有就回到这一步。
+**避坑**：桌面端 5.6+ 会把令牌写成 `$wbEncrypted` 加密包装。要么配 `accounts.atRestKeys`（`scripts/extract-at-rest-key.py` 捞 build key，网关自己解、还能自动续期），要么保证有至少一个明文 pool 文件；两样都没有就回到这一步。
 
 ## 阶段 2：放网关代码 + 启动（2 分钟）
 

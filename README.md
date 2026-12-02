@@ -15,7 +15,7 @@ Claude 桌面端 / Claude Code
       │  ANTHROPIC_BASE_URL = http://127.0.0.1:8789
       ▼
 workbuddy-anthropic-gateway   ← 本项目（Node 直跑 TypeScript，零 npm 依赖）
-      │  读 WorkBuddy 明文凭据 → 转发
+      │  读 WorkBuddy 凭据（明文或加密信封）→ 转发
       ▼
 https://copilot.tencent.com   ← WorkBuddy 客户端同款接口
 ```
@@ -69,6 +69,8 @@ references/
 scripts/
   doctor.ps1                环境体检（只读，先跑这个）
   setup-gateway.ps1         一键部署（幂等）
+  extract-at-rest-key.py    从运行中的 WorkBuddy 捞 build key（解桌面端加密凭据）
+  sync-at-rest-key.py       开机时校验/自愈该密钥（hidden-start.vbs 自动调用）
 workbuddy-anthropic-gateway/  网关源码（零依赖，Node 直接运行）
 ```
 
@@ -80,7 +82,7 @@ workbuddy-anthropic-gateway/  网关源码（零依赖，Node 直接运行）
 | 问 AI 是什么模型，答不对 | 网关为绕校验剥掉了身份信息（已改为注入真实模型名） |
 | 模型选择器只有 3 个或 5 个 | 客户端缓存 / 模型假名没过桌面端三重校验 |
 | 黄色横幅 "provider setup needs a fix" | profile 缺字段或被客户端自己重写剥掉 |
-| 凭据全被跳过 | 桌面端 5.6+ 把令牌加密了，需用明文 pool 文件 |
+| 凭据全被跳过 | 桌面端 5.6+ 把令牌加密了：配 `accounts.atRestKeys`（见 [`workbuddy-anthropic-gateway/README.md`](workbuddy-anthropic-gateway/README.md) 的「解桌面端加密信封」小节），或退回明文 pool 文件 |
 | 重启后连不上，手动启动却正常 | 计划任务记录的旧路径失效（静默失败） |
 | 上下文只有 200K（别处是 1M） | 客户端只认 `/v1/models` 的 `supports_1m` 声明，网关已按上游真实能力如实上报 |
 | 拉起网关时闪黑窗 | 任务直跑 node.exe 自带控制台，已改为 VBS 隐藏启动 |

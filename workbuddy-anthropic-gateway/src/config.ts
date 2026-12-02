@@ -8,6 +8,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(here, "..");
 export const DATA_DIR = join(ROOT, "data");
 export const CONFIG_PATH = join(ROOT, "config.json");
+/** 本机专属覆盖：不进仓库（.gitignore 已忽略），用于放 atRestKeys 这类机器相关配置 */
+export const LOCAL_CONFIG_PATH = join(ROOT, "config.local.json");
 
 export type ModelsConfig = {
   default: string;
@@ -22,9 +24,18 @@ export type UpstreamConfig = {
   timeoutMs: number;
 };
 
+export type AtRestKey = {
+  /** 桌面端信封里声明的 keyId（sha256(key) 前 16 位十六进制） */
+  keyId: string;
+  /** 32 字节裸密钥的 base64 */
+  keyBase64: string;
+};
+
 export type AccountsConfig = {
   dirs: string[];
   extraFiles: string[];
+  /** 解 WorkBuddy 桌面端 5.6+ 的 $wbEncrypted 信封所需；缺省则跳过加密文件 */
+  atRestKeys: AtRestKey[];
 };
 
 export type Config = {
@@ -56,13 +67,13 @@ const DEFAULTS: Config = {
   port: 8789,
   host: "127.0.0.1",
   models: {
-    default: "glm-5.3-flash",
+    default: "deepseek-v4.1-flash",
     map: {
-      "claude-opus": "glm-5.3-flash",
-      "claude-sonnet": "glm-5.3-flash",
+      "claude-opus": "deepseek-v4.1-flash",
+      "claude-sonnet": "deepseek-v4.1-flash",
       "claude-haiku": "deepseek-v4.1-flash",
     },
-    fallbackOrder: ["glm-5.3-flash", "deepseek-v4.1-flash", "hy3"],
+    fallbackOrder: ["deepseek-v4.1-flash", "glm-5.3-flash", "hy3"],
   },
   upstream: {
     baseUrl: "https://copilot.tencent.com",
@@ -76,6 +87,7 @@ const DEFAULTS: Config = {
       "%LOCALAPPDATA%/CodeBuddyExtension/Data/Public/auth",
     ],
     extraFiles: [],
+    atRestKeys: [],
   },
   modelFallback: true,
   keepAliveMs: 15_000,
@@ -86,11 +98,41 @@ function pick<T>(value: T | undefined, fallback: T): T {
   return value === undefined || value === null ? fallback : value;
 }
 
-export function loadConfig(): Config {
-  let raw: Partial<Config> = {};
-  if (existsSync(CONFIG_PATH)) {
-    raw = JSON.parse(readFileSync(CONFIG_PATH, "utf8").replace(/^﻿/, "")) as Partial<Config>;
+function readJson(file: string): Record<string, unknown> | null {
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, "utf8").replace(/^﻿/, "")) as Record<string, unknown>;
+  } catch {
+    return null;
   }
+}
+
+/** 深合并：对象递归合并，数组与标量直接覆盖（local 优先）。 */
+function mergeDeep(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    const prev = out[key];
+    if (
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value) &&
+      prev &&
+      typeof prev === "object" &&
+      !Array.isArray(prev)
+    ) {
+      out[key] = mergeDeep(prev as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export function loadConfig(): Config {
+  let raw: Partial<Config> = (readJson(CONFIG_PATH) ?? {}) as Partial<Config>;
+  // config.local.json 覆盖 config.json：本机 build key、代理、端口等不需要提交的内容放这里
+  const local = readJson(LOCAL_CONFIG_PATH);
+  if (local) raw = mergeDeep(raw as Record<string, unknown>, local) as Partial<Config>;
 
   const models = raw.models ?? ({} as Partial<ModelsConfig>);
   const upstream = raw.upstream ?? ({} as Partial<UpstreamConfig>);
@@ -113,6 +155,7 @@ export function loadConfig(): Config {
     accounts: {
       dirs: pick(accounts.dirs, DEFAULTS.accounts.dirs).map(expandEnv),
       extraFiles: pick(accounts.extraFiles, DEFAULTS.accounts.extraFiles).map(expandEnv),
+      atRestKeys: pick(accounts.atRestKeys, DEFAULTS.accounts.atRestKeys),
     },
     modelFallback: pick(raw.modelFallback, DEFAULTS.modelFallback),
     keepAliveMs: pick(raw.keepAliveMs, DEFAULTS.keepAliveMs),

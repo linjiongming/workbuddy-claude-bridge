@@ -119,4 +119,4 @@ Never claim to be a Claude model or made by Anthropic.
 - **但计划任务记录的是注册那一刻的绝对路径。** 一旦网关目录被移动/删除（比如在临时目录里做过部署测试后删掉），任务会**静默失败**——不弹任何提示，你只会发现"今天连不上了"。查 `Get-ScheduledTaskInfo` 的 `LastTaskResult`，若是 `2147942667`（`0x8007010B`，"目录名无效"）就是这个问题，在**当前**目录重跑 setup 脚本即可
 - **网关资源占用极低**（约 60-90 MB 内存、空闲 CPU 近 0、只监听 127.0.0.1），可以常开，不必开开关关
 - **改网关配置不用重启**：`config.json` 有热重载（保存即生效）。但改**代码**必须重启
-- **凭据文件**：网关只认明文的 `workbuddy-pool-*.info` / `workbuddy-scan-*.info`；桌面端 5.6+ 写的 `$wbEncrypted` 加密包装会被跳过（这是设计，不是 bug——不猜密码是对的）
+- **凭据文件**：网关优先用明文 `workbuddy-pool-*.info` / `workbuddy-scan-*.info`；桌面端 5.6+ 的 `$wbEncrypted` 信封在 `accounts.atRestKeys` 配好 build key 后也能解（`scripts/extract-at-rest-key.py` 捞 key），解不开就跳过——绝不猜密码

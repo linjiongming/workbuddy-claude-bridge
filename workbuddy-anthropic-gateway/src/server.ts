@@ -3,9 +3,9 @@ import { watchFile } from "node:fs";
 import { CONFIG_PATH } from "./config.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ensureApiKey, loadConfig } from "./config.ts";
+import { ensureApiKey, loadConfig, type Config } from "./config.ts";
 import { AccountPool } from "./accounts.ts";
-import { buildUpstreamBody, modelCandidates, type AnthropicRequest } from "./anthropic.ts";
+import { buildUpstreamBody, modelCandidates, sanitizeSystemIdentity, stripBillingHeader, type AnthropicRequest } from "./anthropic.ts";
 import { forwardChat } from "./upstream.ts";
 import { renderPage } from "./page.ts";
 import {
@@ -206,8 +206,9 @@ function describeSkipped(): string {
   return (
     " 跳过的文件：" +
     pool.skipped.map((s) => `\n  - ${s.path} → ${s.reason}`).join("") +
-    "\n提示：桌面端 5.6.0+ 会把令牌写成 $wbEncrypted 加密包装，读不了属正常。" +
-    "用 xdpool 插件的「添加账号」扫码登录，或让 workbuddy-switch 同步一次，会生成明文的 workbuddy-pool-*.info。"
+    "\n提示：桌面端 5.6.0+ 会把令牌写成 $wbEncrypted 加密信封。" +
+    "在 config.json 配 accounts.atRestKeys（python scripts/extract-at-rest-key.py 可捞出 build key）就能直接解，" +
+    "或用 xdpool 插件的「添加账号」扫码、让 workbuddy-switch 同步一次，生成明文的 workbuddy-pool-*.info。"
   );
 }
 
@@ -311,6 +312,13 @@ async function handleMessages(req: IncomingMessage, res: ServerResponse, raw: st
   }
 
   const requestedRaw = typeof payload.model === "string" && payload.model ? payload.model : cfg.models.default;
+  // 诊断:WB_LOG_HEADERS=1 时打印客户端发来的与账号/缓存相关的请求头
+  if (process.env.WB_LOG_HEADERS) {
+    const interesting = Object.entries(req.headers)
+      .filter(([k]) => /wb-|anthropic-|x-api-key|user-agent|authorization|openai/i.test(k))
+      .map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(",") : v}`);
+    log(`   [headers] ${interesting.join(" | ")}`);
+  }
   // 桌面端动态发现发的假名(claude-xxx-n)→ 反查真实上游模型;1M 变体带 [1m] 后缀,先剥掉
   const requested = aliasToReal.get(requestedRaw.replace(/\[1m\]$/i, "")) ?? requestedRaw.replace(/\[1m\]$/i, "");
   // [临时排障] 记录 system 标记(只看是什么触发了 11128,排完删)
@@ -479,6 +487,722 @@ async function handleTest(res: ServerResponse): Promise<void> {
   }
 }
 
+
+type OpenAIChatRequest = {
+  model?: string;
+  messages?: Array<{
+    role?: string;
+    content?: unknown;
+    tool_calls?: unknown[];
+    tool_call_id?: string;
+    name?: string;
+  }>;
+  max_tokens?: number;
+  max_completion_tokens?: number;
+  stream?: boolean;
+  temperature?: number;
+  top_p?: number;
+  stop?: string | string[];
+  tools?: unknown[];
+  tool_choice?: unknown;
+  parallel_tool_calls?: boolean;
+};
+
+function sendOpenAIError(res: ServerResponse, status: number, message: string): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  sendJson(res, status, {
+    error: { message, type: errorType(status), param: null, code: status },
+  });
+}
+
+function openAIContentToText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const block = part as Record<string, unknown>;
+        return block?.type === "text" && typeof block.text === "string" ? block.text : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+/** Codex/OpenAI 的 system/developer 消息也可能带 Claude Code 身份标记，按同一规则净化。 */
+function sanitizeOpenAIMessages(messages: OpenAIChatRequest["messages"], realModel: string): unknown[] {
+  return (messages ?? []).map((message) => {
+    const role = message?.role === "developer" ? "system" : message?.role;
+    if (role === "system") {
+      const text = openAIContentToText(message.content);
+      return { ...message, role, content: sanitizeSystemIdentity(stripBillingHeader(text), realModel) };
+    }
+    return message;
+  });
+}
+
+function buildOpenAIUpstreamBody(payload: OpenAIChatRequest, cfg: Config, model: string): Record<string, unknown> {
+  const requestedMax =
+    typeof payload.max_completion_tokens === "number"
+      ? payload.max_completion_tokens
+      : typeof payload.max_tokens === "number"
+        ? payload.max_tokens
+        : 8192;
+  const body: Record<string, unknown> = {
+    model,
+    messages: sanitizeOpenAIMessages(payload.messages, model),
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: Math.max(requestedMax, cfg.minMaxTokens ?? 0),
+  };
+  if (typeof payload.temperature === "number") body.temperature = payload.temperature;
+  if (typeof payload.top_p === "number") body.top_p = payload.top_p;
+  if (payload.stop !== undefined) body.stop = payload.stop;
+  if (Array.isArray(payload.tools) && payload.tools.length) body.tools = payload.tools;
+  if (payload.tool_choice !== undefined) body.tool_choice = payload.tool_choice;
+  if (typeof payload.parallel_tool_calls === "boolean") body.parallel_tool_calls = payload.parallel_tool_calls;
+  return body;
+}
+
+type PendingOpenAITool = { id: string; name: string; args: string };
+
+/** 上游只返回 SSE；OpenAI Chat Completions 客户端要非流式时，在本地聚合成完整响应。 */
+async function serveOpenAISuccess(
+  res: ServerResponse,
+  upstream: Response,
+  fallbackModel: string,
+  wantsStream: boolean,
+): Promise<void> {
+  const body = upstream.body;
+  if (!body) {
+    sendOpenAIError(res, 502, "上游没有返回响应体");
+    return;
+  }
+  const reader = (body as ReadableStream<Uint8Array>).getReader();
+
+  if (wantsStream) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      "x-wb-model-used": fallbackModel,
+    });
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value?.length) res.write(Buffer.from(value));
+      }
+    } catch (error) {
+      log("OpenAI 流式转发中断:", String(error));
+    } finally {
+      try { await reader.cancel(); } catch {}
+      if (!res.writableEnded) res.end();
+    }
+    return;
+  }
+
+  const decoder = createSseDecoder();
+  const textDecoder = new TextDecoder();
+  let id = "";
+  let responseModel = fallbackModel;
+  let content = "";
+  let finishReason: string | null = null;
+  let usage: Record<string, unknown> | null = null;
+  const toolCalls = new Map<number, PendingOpenAITool>();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const data of decoder(textDecoder.decode(value, { stream: true }))) {
+        if (data === "[DONE]") continue;
+        let chunk: Record<string, unknown>;
+        try { chunk = JSON.parse(data) as Record<string, unknown>; } catch { continue; }
+        if (typeof chunk.id === "string") id = chunk.id;
+        if (typeof chunk.model === "string" && chunk.model) responseModel = chunk.model;
+        if (chunk.usage && typeof chunk.usage === "object") usage = chunk.usage as Record<string, unknown>;
+        const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
+        const choice = choices?.[0];
+        if (!choice) continue;
+        const delta = (choice.delta ?? {}) as Record<string, unknown>;
+        if (typeof delta.content === "string") content += delta.content;
+        const deltas = delta.tool_calls as Array<Record<string, unknown>> | undefined;
+        for (const call of deltas ?? []) {
+          const index = typeof call.index === "number" ? call.index : 0;
+          let pending = toolCalls.get(index);
+          if (!pending) { pending = { id: "", name: "", args: "" }; toolCalls.set(index, pending); }
+          if (typeof call.id === "string") pending.id = call.id;
+          const fn = (call.function ?? {}) as Record<string, unknown>;
+          if (typeof fn.name === "string") pending.name += fn.name;
+          if (typeof fn.arguments === "string") pending.args += fn.arguments;
+        }
+        if (typeof choice.finish_reason === "string") finishReason = choice.finish_reason;
+      }
+    }
+  } catch (error) {
+    sendOpenAIError(res, 502, `读取上游流失败: ${String(error)}`);
+    return;
+  } finally {
+    try { await reader.cancel(); } catch {}
+  }
+
+  const calls = [...toolCalls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, call], index) => ({
+      id: call.id || `call_${index}`,
+      type: "function",
+      function: { name: call.name, arguments: call.args || "{}" },
+    }))
+    .filter((call) => Boolean(call.function.name));
+
+  const message: Record<string, unknown> = { role: "assistant", content: content || null };
+  if (calls.length) message.tool_calls = calls;
+  const response: Record<string, unknown> = {
+    id: id || `chatcmpl-${Date.now().toString(36)}`,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: responseModel,
+    choices: [{ index: 0, message, finish_reason: finishReason ?? (calls.length ? "tool_calls" : "stop"), logprobs: null }],
+  };
+  if (usage) response.usage = usage;
+  res.setHeader("x-wb-model-used", responseModel);
+  sendJson(res, 200, response);
+}
+
+async function handleOpenAIChat(req: IncomingMessage, res: ServerResponse, raw: string): Promise<void> {
+  let payload: OpenAIChatRequest;
+  try { payload = JSON.parse(raw) as OpenAIChatRequest; } catch {
+    sendOpenAIError(res, 400, "请求体不是合法 JSON");
+    return;
+  }
+  if (!Array.isArray(payload.messages)) {
+    sendOpenAIError(res, 400, "缺少 messages 数组");
+    return;
+  }
+
+  const requestedRaw = typeof payload.model === "string" && payload.model ? payload.model : cfg.models.default;
+  const requested = aliasToReal.get(requestedRaw.replace(/\[1m\]$/i, "")) ?? requestedRaw.replace(/\[1m\]$/i, "");
+  const preferredHeader = req.headers["x-wb-account"];
+  const preferred = typeof preferredHeader === "string" ? preferredHeader : null;
+  const cred = pool.pick(preferred);
+  if (!cred) {
+    sendOpenAIError(res, 503, "本机没有可用的 WorkBuddy 账号。" + describeSkipped());
+    return;
+  }
+
+  const wantsStream = payload.stream === true;
+  log(`→ OpenAI chat ${wantsStream ? "流式" : "非流式"} model=${requested} account=${pool.label(cred)}`);
+  let lastStatus = 0;
+  let lastMessage = "";
+  const candidates = modelCandidates(requested, cfg);
+
+  for (const model of candidates) {
+    const upstreamBody = buildOpenAIUpstreamBody(payload, cfg, model);
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    req.on("close", onClose);
+
+    let result = await forwardChat(cfg, cred, pool.tokenFor(cred), upstreamBody, abort.signal);
+    if (!result.ok && result.status === 401) {
+      const refreshed = await pool.refresh(cred);
+      if (refreshed) {
+        log(`   ${pool.label(cred)} 令牌已刷新，重试 OpenAI chat`);
+        result = await forwardChat(cfg, refreshed, pool.tokenFor(refreshed), upstreamBody, abort.signal);
+      }
+    }
+    req.off("close", onClose);
+
+    if (result.ok) {
+      await serveOpenAISuccess(res, result.response, model, wantsStream);
+      return;
+    }
+
+    lastStatus = result.status;
+    lastMessage = result.message;
+    if (cfg.modelFallback && FALLBACK_STATUSES.has(result.status)) {
+      log(`   OpenAI ${model} 不可用（HTTP ${result.status}），尝试下一个模型`);
+      continue;
+    }
+    sendOpenAIError(res, clientStatus(result.status), lastMessage);
+    return;
+  }
+
+  sendOpenAIError(res, clientStatus(lastStatus), `所有候选模型均不可用，最后一个错误：${lastMessage || "未知"}`);
+}
+
+
+type ResponsesRequest = {
+  model?: string;
+  input?: unknown;
+  instructions?: string;
+  tools?: Array<Record<string, unknown>>;
+  tool_choice?: unknown;
+  parallel_tool_calls?: boolean;
+  max_output_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+  stream?: boolean;
+};
+
+function makeResponseId(prefix: string): string {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+}
+
+function responseContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const block = part as Record<string, unknown>;
+        if (typeof block.text === "string") return block.text;
+        if (typeof block.output === "string") return block.output;
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (content && typeof content === "object") {
+    const block = content as Record<string, unknown>;
+    if (typeof block.text === "string") return block.text;
+    if (typeof block.output === "string") return block.output;
+  }
+  return "";
+}
+
+/** Responses API 的 input 项转换成 OpenAI chat messages。 */
+function responsesInputToChatMessages(input: unknown, instructions?: string): Array<Record<string, unknown>> {
+  const messages: Array<Record<string, unknown>> = [];
+  if (instructions) messages.push({ role: "system", content: instructions });
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: input });
+    return messages;
+  }
+  if (!Array.isArray(input)) return messages;
+
+  for (const raw of input) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = raw as Record<string, unknown>;
+    const type = typeof item.type === "string" ? item.type : "message";
+    if (type === "message" || item.role) {
+      const role = item.role === "developer" ? "system" : typeof item.role === "string" ? item.role : "user";
+      messages.push({ role, content: responseContentText(item.content) });
+      continue;
+    }
+    if (type === "function_call") {
+      const call = {
+        id: String(item.call_id ?? item.id ?? makeResponseId("call_")),
+        type: "function",
+        function: { name: String(item.name ?? ""), arguments: String(item.arguments ?? "{}") },
+      };
+      const last = messages[messages.length - 1];
+      if (last?.role === "assistant") {
+        const existing = Array.isArray(last.tool_calls) ? last.tool_calls : [];
+        last.tool_calls = [...existing, call];
+      } else {
+        messages.push({ role: "assistant", content: null, tool_calls: [call] });
+      }
+      continue;
+    }
+    if (type === "function_call_output") {
+      const output = responseContentText(item.output) || (typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? ""));
+      messages.push({ role: "tool", tool_call_id: String(item.call_id ?? ""), content: output });
+      continue;
+    }
+    // reasoning / web_search_call / 等 Responses 内部项不转给上游
+  }
+  return messages;
+}
+
+function convertResponsesTools(tools: ResponsesRequest["tools"]): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(tools) || tools.length === 0) return null;
+  const rows: Array<Record<string, unknown>> = [];
+  for (const raw of tools) {
+    if (!raw || typeof raw !== "object") continue;
+    const tool = raw as Record<string, unknown>;
+    if (tool.type !== "function" || typeof tool.name !== "string") continue;
+    rows.push({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        parameters: tool.parameters ?? { type: "object", properties: {} },
+        ...(typeof tool.strict === "boolean" ? { strict: tool.strict } : {}),
+      },
+    });
+  }
+  return rows.length ? rows : null;
+}
+
+function convertResponsesToolChoice(choice: unknown): unknown {
+  if (choice === undefined) return undefined;
+  if (typeof choice === "string") return choice;
+  if (choice && typeof choice === "object") {
+    const obj = choice as Record<string, unknown>;
+    if (obj.type === "function" && typeof obj.name === "string") {
+      return { type: "function", function: { name: obj.name } };
+    }
+    return choice;
+  }
+  return undefined;
+}
+
+function buildResponsesUpstreamBody(payload: ResponsesRequest, cfg: Config, model: string): Record<string, unknown> {
+  const messages = sanitizeOpenAIMessages(responsesInputToChatMessages(payload.input, payload.instructions), model);
+  const requestedMax =
+    typeof payload.max_output_tokens === "number" ? payload.max_output_tokens : 8192;
+  const body: Record<string, unknown> = {
+    model,
+    messages,
+    stream: true,
+    stream_options: { include_usage: true },
+    max_tokens: Math.max(requestedMax, cfg.minMaxTokens ?? 0),
+  };
+  if (typeof payload.temperature === "number") body.temperature = payload.temperature;
+  if (typeof payload.top_p === "number") body.top_p = payload.top_p;
+  if (typeof payload.parallel_tool_calls === "boolean") body.parallel_tool_calls = payload.parallel_tool_calls;
+  const tools = convertResponsesTools(payload.tools);
+  if (tools) body.tools = tools;
+  const toolChoice = convertResponsesToolChoice(payload.tool_choice);
+  if (toolChoice !== undefined) body.tool_choice = toolChoice;
+  return body;
+}
+
+type ResponsesTextState = { itemId: string; text: string; outputIndex: number; added: boolean };
+type ResponsesToolState = {
+  itemId: string;
+  callId: string;
+  name: string;
+  args: string;
+  outputIndex: number;
+  added: boolean;
+  pendingArgs: string;
+};
+
+/** 把上游 OpenAI SSE 翻译成 Codex 使用的 Responses API SSE。 */
+async function serveResponsesSuccess(
+  res: ServerResponse,
+  upstream: Response,
+  fallbackModel: string,
+  wantsStream: boolean,
+): Promise<void> {
+  const body = upstream.body;
+  if (!body) {
+    sendOpenAIError(res, 502, "上游没有返回响应体");
+    return;
+  }
+  const reader = (body as ReadableStream<Uint8Array>).getReader();
+  const decoder = createSseDecoder();
+  const textDecoder = new TextDecoder();
+  const responseId = makeResponseId("resp_");
+  const createdAt = Math.floor(Date.now() / 1000);
+  let responseModel = fallbackModel;
+  let usage: Record<string, unknown> | null = null;
+  let nextOutputIndex = 0;
+  const textState: ResponsesTextState = { itemId: makeResponseId("msg_"), text: "", outputIndex: -1, added: false };
+  const toolStates = new Map<number, ResponsesToolState>();
+
+  if (wantsStream) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      "x-wb-model-used": fallbackModel,
+    });
+  }
+
+  const emit = (event: string, data: Record<string, unknown>): void => {
+    if (wantsStream) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const baseResponse = (status: string): Record<string, unknown> => ({
+    id: responseId,
+    object: "response",
+    created_at: createdAt,
+    status,
+    model: responseModel,
+    output: [],
+    usage: null,
+  });
+
+  if (wantsStream) {
+    emit("response.created", { type: "response.created", response: baseResponse("in_progress") });
+    emit("response.in_progress", { type: "response.in_progress", response: baseResponse("in_progress") });
+  }
+
+  const startTextItem = (): void => {
+    if (textState.added) return;
+    if (textState.outputIndex < 0) textState.outputIndex = nextOutputIndex++;
+    textState.added = true;
+    emit("response.output_item.added", {
+      type: "response.output_item.added",
+      output_index: textState.outputIndex,
+      item: { id: textState.itemId, type: "message", status: "in_progress", role: "assistant", content: [] },
+    });
+    emit("response.content_part.added", {
+      type: "response.content_part.added",
+      item_id: textState.itemId,
+      output_index: textState.outputIndex,
+      content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
+    });
+  };
+
+  const appendText = (delta: string): void => {
+    if (!delta) return;
+    startTextItem();
+    textState.text += delta;
+    emit("response.output_text.delta", {
+      type: "response.output_text.delta",
+      item_id: textState.itemId,
+      output_index: textState.outputIndex,
+      content_index: 0,
+      delta,
+    });
+  };
+
+  const startToolItem = (tool: ResponsesToolState): void => {
+    if (tool.added) return;
+    if (!tool.name) return;
+    tool.added = true;
+    emit("response.output_item.added", {
+      type: "response.output_item.added",
+      output_index: tool.outputIndex,
+      item: {
+        id: tool.itemId,
+        type: "function_call",
+        status: "in_progress",
+        call_id: tool.callId,
+        name: tool.name,
+        arguments: "",
+      },
+    });
+    if (tool.pendingArgs) {
+      emit("response.function_call_arguments.delta", {
+        type: "response.function_call_arguments.delta",
+        item_id: tool.itemId,
+        output_index: tool.outputIndex,
+        delta: tool.pendingArgs,
+      });
+      tool.pendingArgs = "";
+    }
+  };
+
+  const appendToolCall = (raw: Record<string, unknown>): void => {
+    const index = typeof raw.index === "number" ? raw.index : 0;
+    let tool = toolStates.get(index);
+    if (!tool) {
+      tool = {
+        itemId: makeResponseId("fc_"),
+        callId: "",
+        name: "",
+        args: "",
+        outputIndex: nextOutputIndex++,
+        added: false,
+        pendingArgs: "",
+      };
+      toolStates.set(index, tool);
+    }
+    if (typeof raw.id === "string" && raw.id) tool.callId = raw.id;
+    const fn = (raw.function ?? {}) as Record<string, unknown>;
+    if (typeof fn.name === "string" && fn.name) {
+      tool.name += fn.name;
+      startToolItem(tool);
+    }
+    if (typeof fn.arguments === "string" && fn.arguments) {
+      tool.args += fn.arguments;
+      if (tool.added) {
+        emit("response.function_call_arguments.delta", {
+          type: "response.function_call_arguments.delta",
+          item_id: tool.itemId,
+          output_index: tool.outputIndex,
+          delta: fn.arguments,
+        });
+      } else {
+        tool.pendingArgs += fn.arguments;
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (const data of decoder(textDecoder.decode(value, { stream: true }))) {
+        if (data === "[DONE]") continue;
+        let chunk: Record<string, unknown>;
+        try { chunk = JSON.parse(data) as Record<string, unknown>; } catch { continue; }
+        if (typeof chunk.model === "string" && chunk.model) responseModel = chunk.model;
+        if (chunk.usage && typeof chunk.usage === "object") usage = chunk.usage as Record<string, unknown>;
+        const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
+        for (const choice of choices ?? []) {
+          const delta = (choice.delta ?? {}) as Record<string, unknown>;
+          if (typeof delta.content === "string" && delta.content) appendText(delta.content);
+          const calls = delta.tool_calls as Array<Record<string, unknown>> | undefined;
+          for (const call of calls ?? []) appendToolCall(call);
+        }
+      }
+    }
+  } catch (error) {
+    if (wantsStream) {
+      emit("response.failed", {
+        type: "response.failed",
+        response: { ...baseResponse("failed"), error: { code: "upstream_error", message: String(error) } },
+      });
+      if (!res.writableEnded) res.end();
+    } else {
+      sendOpenAIError(res, 502, `读取上游流失败: ${String(error)}`);
+    }
+    return;
+  } finally {
+    try { await reader.cancel(); } catch {}
+  }
+
+  const output: Array<Record<string, unknown>> = [];
+  if (textState.added) {
+    const part = { type: "output_text", text: textState.text, annotations: [] };
+    emit("response.output_text.done", {
+      type: "response.output_text.done",
+      item_id: textState.itemId,
+      output_index: textState.outputIndex,
+      content_index: 0,
+      text: textState.text,
+    });
+    emit("response.content_part.done", {
+      type: "response.content_part.done",
+      item_id: textState.itemId,
+      output_index: textState.outputIndex,
+      content_index: 0,
+      part,
+    });
+    const item = {
+      id: textState.itemId,
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [part],
+    };
+    emit("response.output_item.done", {
+      type: "response.output_item.done",
+      output_index: textState.outputIndex,
+      item,
+    });
+    output.push({ outputIndex: textState.outputIndex, item });
+  }
+
+  for (const tool of [...toolStates.values()].sort((a, b) => a.outputIndex - b.outputIndex)) {
+    if (!tool.added) startToolItem(tool);
+    const args = tool.args || "{}";
+    emit("response.function_call_arguments.done", {
+      type: "response.function_call_arguments.done",
+      item_id: tool.itemId,
+      output_index: tool.outputIndex,
+      arguments: args,
+    });
+    const item = {
+      id: tool.itemId,
+      type: "function_call",
+      status: "completed",
+      call_id: tool.callId || makeResponseId("call_"),
+      name: tool.name,
+      arguments: args,
+    };
+    emit("response.output_item.done", {
+      type: "response.output_item.done",
+      output_index: tool.outputIndex,
+      item,
+    });
+    output.push({ outputIndex: tool.outputIndex, item });
+  }
+
+  const sortedOutput = output.sort((a, b) => Number(a.outputIndex) - Number(b.outputIndex)).map((entry) => entry.item);
+  const responsePayload: Record<string, unknown> = {
+    id: responseId,
+    object: "response",
+    created_at: createdAt,
+    status: "completed",
+    model: responseModel,
+    output: sortedOutput,
+    usage: usage
+      ? {
+          input_tokens: usage.prompt_tokens ?? 0,
+          output_tokens: usage.completion_tokens ?? 0,
+          total_tokens: usage.total_tokens ?? 0,
+        }
+      : { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  };
+
+  if (wantsStream) {
+    emit("response.completed", { type: "response.completed", response: responsePayload });
+    if (!res.writableEnded) res.end();
+  } else {
+    res.setHeader("x-wb-model-used", responseModel);
+    sendJson(res, 200, responsePayload);
+  }
+}
+
+async function handleResponses(req: IncomingMessage, res: ServerResponse, raw: string): Promise<void> {
+  let payload: ResponsesRequest;
+  try { payload = JSON.parse(raw) as ResponsesRequest; } catch {
+    sendOpenAIError(res, 400, "请求体不是合法 JSON");
+    return;
+  }
+  const requestedRaw = typeof payload.model === "string" && payload.model ? payload.model : cfg.models.default;
+  const requested = aliasToReal.get(requestedRaw.replace(/\[1m\]$/i, "")) ?? requestedRaw.replace(/\[1m\]$/i, "");
+  const preferredHeader = req.headers["x-wb-account"];
+  const preferred = typeof preferredHeader === "string" ? preferredHeader : null;
+  const cred = pool.pick(preferred);
+  if (!cred) {
+    sendOpenAIError(res, 503, "本机没有可用的 WorkBuddy 账号。" + describeSkipped());
+    return;
+  }
+
+  const wantsStream = payload.stream === true;
+  log(`→ OpenAI responses ${wantsStream ? "流式" : "非流式"} model=${requested} account=${pool.label(cred)}`);
+  let lastStatus = 0;
+  let lastMessage = "";
+  const candidates = modelCandidates(requested, cfg);
+
+  for (const model of candidates) {
+    const upstreamBody = buildResponsesUpstreamBody(payload, cfg, model);
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    req.on("close", onClose);
+
+    let result = await forwardChat(cfg, cred, pool.tokenFor(cred), upstreamBody, abort.signal);
+    if (!result.ok && result.status === 401) {
+      const refreshed = await pool.refresh(cred);
+      if (refreshed) {
+        log(`   ${pool.label(cred)} 令牌已刷新，重试 OpenAI responses`);
+        result = await forwardChat(cfg, refreshed, pool.tokenFor(refreshed), upstreamBody, abort.signal);
+      }
+    }
+    req.off("close", onClose);
+
+    if (result.ok) {
+      await serveResponsesSuccess(res, result.response, model, wantsStream);
+      return;
+    }
+
+    lastStatus = result.status;
+    lastMessage = result.message;
+    if (cfg.modelFallback && FALLBACK_STATUSES.has(result.status)) {
+      log(`   OpenAI responses ${model} 不可用（HTTP ${result.status}），尝试下一个模型`);
+      continue;
+    }
+    sendOpenAIError(res, clientStatus(result.status), lastMessage);
+    return;
+  }
+
+  sendOpenAIError(res, clientStatus(lastStatus), `所有候选模型均不可用，最后一个错误：${lastMessage || "未知"}`);
+}
+
 const server = createServer((req, res) => {
   void (async () => {
     const url = new URL(req.url ?? "/", `http://${cfg.host}`);
@@ -518,9 +1242,23 @@ const server = createServer((req, res) => {
       if (path.startsWith("/v1/")) {
         const provided = extractKey(req);
         if (provided !== apiKey) {
-          sendError(res, 401, "API key 无效或缺失。密钥见 data/api-key.txt。");
+          if (path === "/v1/chat/completions" || path === "/v1/responses") {
+            sendOpenAIError(res, 401, "API key 无效或缺失。密钥见 data/api-key.txt。");
+          } else {
+            sendError(res, 401, "API key 无效或缺失。密钥见 data/api-key.txt。");
+          }
           return;
         }
+      }
+
+      if (method === "POST" && path === "/v1/chat/completions") {
+        await handleOpenAIChat(req, res, await readBody(req));
+        return;
+      }
+
+      if (method === "POST" && path === "/v1/responses") {
+        await handleResponses(req, res, await readBody(req));
+        return;
       }
 
       if (method === "POST" && path === "/v1/messages") {
@@ -561,6 +1299,8 @@ const server = createServer((req, res) => {
           const supports1m = typeof m.maxInputTokens === "number" && m.maxInputTokens >= 1_000_000;
           return {
             type: "model",
+            object: "model",
+            owned_by: "workbuddy",
             id: alias,
             display_name: m.id + (credit ? ` (${credit})` : ""),
             anthropic_family_tier: tier,
@@ -570,7 +1310,8 @@ const server = createServer((req, res) => {
         });
         log(`← /v1/models 发现请求: 返回 ${rows.length} 个模型 (catalog=${models.length})`);
         sendJson(res, 200, {
-          data: rows.length ? rows : [{ type: "model", id: cfg.models.default, display_name: cfg.models.default, created_at: new Date(0).toISOString() }],
+          object: "list",
+          data: rows.length ? rows : [{ type: "model", object: "model", owned_by: "workbuddy", id: cfg.models.default, display_name: cfg.models.default, created_at: new Date(0).toISOString() }],
           has_more: false,
           first_id: rows[0]?.id ?? cfg.models.default,
           last_id: rows.at(-1)?.id ?? cfg.models.default,

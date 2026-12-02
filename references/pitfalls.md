@@ -76,9 +76,15 @@
 
 ## #5 凭据全部跳过 "$wbEncrypted 加密包装或缺失"
 
-**根因**:WorkBuddy 桌面端 5.6.0+ 把 accessToken 写成 `$wbEncrypted` 加密对象，网关只认**裸字符串**，这类文件会被跳过（不做任何猜测性解包——猜错会拿密文当令牌用）。
+**根因**:WorkBuddy 桌面端 5.6.0+ 把 accessToken 写成 `$wbEncrypted` 信封（AES-256-GCM + `WB-AAD\0` 认证上下文），密钥是编译进 `WorkBuddy-app.exe` 的 build key，不落盘。
 
-**修法**（任选其一，产出明文 `workbuddy-pool-*.info`):
+**修法 A（推荐，凭据可自动续期）**:配 `accounts.atRestKeys` 让网关自己解信封
+- 在桌面端运行中执行 `python scripts/extract-at-rest-key.py` 拿到 `symmetricKey keyId/keyBase64`
+- 写进网关的 `config.local.json`（本机覆盖文件，已 gitignore，不会进仓库）→ 重启网关，启动日志里的账号来源会显示 `workbuddy-desktop.info`
+- 解出来的是 `accessToken` + `refreshToken`，401 时网关能自己 refresh
+- WorkBuddy 升级后 keyId 会变（日志里写「没有可解开的密钥」）→ 重跑脚本换配置
+
+**修法 B（备用，只有明文凭据，不能续期）**:产出明文 `workbuddy-pool-*.info`
 - 用 **xdpool 插件**卡片的「添加账号」扫码登录
 - 让 **workbuddy-switch** 同步一次
 
